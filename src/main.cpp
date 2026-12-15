@@ -2,6 +2,10 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
+#include <string>
+#include <cerrno>
+#include <cstdio>
+#include "socket_utils.h"
 
 int main() {
 
@@ -58,55 +62,86 @@ int main() {
 
     std::cout << "Client connected\n";
 
-    // 6. Receive and send messages
+    
+    std::string request;
     char buffer[1024];
 
-    while (true) {
+    //  Receive HTTP request headers
+    while (request.find("\r\n\r\n") == std::string::npos) {
 
-        ssize_t bytes_received = recv(client_fd,
-                                      buffer,
-                                      sizeof(buffer),
-                                      0);
+        ssize_t bytes_received = recv(
+            client_fd,
+            buffer,
+            sizeof(buffer),
+            0
+        );
+
+        if (bytes_received < 0) {
+
+            if (errno == EINTR)
+                continue;
+
+            perror("Receive failed");
+            close(client_fd);
+            close(server_fd);
+            return 1;
+        }
 
         if (bytes_received == 0) {
             std::cout << "Client disconnected\n";
-            break;
+            close(client_fd);
+            close(server_fd);
+            return 0;
         }
 
-        if (bytes_received < 0) {
-            perror("Receive failed");
-            break;
-        }
+        request.append(buffer, bytes_received);
 
-        std::cout << "Client: ";
-        std::cout.write(buffer, bytes_received);
-        std::cout << std::flush;
-
-        // Echo the received data back to the client
-        ssize_t total_sent = 0;
-
-        while (total_sent < bytes_received) {
-            ssize_t bytes_sent = send(
-                client_fd,
-                buffer + total_sent,
-                bytes_received - total_sent,
-                MSG_NOSIGNAL
-            );
-
-            if (bytes_sent <= 0) {
-                break;
-            }
-
-            total_sent += bytes_sent;
-        }
-
-        if (total_sent != bytes_received) {
-            std::cerr << "Send failed\n";
-            break;
+        // Prevent unlimited header accumulation
+        if (request.size() > 8192) {
+            std::cerr << "Request too large\n";
+            close(client_fd);
+            close(server_fd);
+            return 1;
         }
     }
 
-    // 7. Close both sockets
+    // Print the received HTTP request
+    std::cout << "HTTP Request:\n";
+    std::cout << request << "\n";
+
+    //  Create the HTTP response body
+    std::string body =
+        "<html>"
+        "<head><title>My Server</title></head>"
+        "<body>"
+        "<h1>My C++ HTTP Server</h1>"
+        "<p>Built using raw TCP sockets.</p>"
+        "</body>"
+        "</html>";
+    //  Construct the complete HTTP response
+    std::string response =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: text/html\r\n"
+        "Content-Length: " + std::to_string(body.size()) + "\r\n"
+        "Connection: close\r\n"
+        "\r\n" +
+        body;
+
+    //  Send the complete response
+    if (!send_all(client_fd,
+                response.data(),
+                response.size())) {
+
+        std::cerr << "Failed to send HTTP response\n";
+        close(client_fd);
+        close(server_fd);
+        return 1;
+    }
+
+    std::cout << "HTTP response sent\n";
+
+
+    //  Close both sockets
     close(client_fd);
     close(server_fd);
 
