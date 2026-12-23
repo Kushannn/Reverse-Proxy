@@ -10,6 +10,14 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
+#include <optional>
+#include <charconv>
+#include <algorithm>
+#include <unordered_set>
+#include <sstream>
+#include <cctype>
+#include <system_error>
+#include "backend.h"
 
 
 //responsible only for receiving the HTTP request and checking its size and boundaries.
@@ -84,6 +92,41 @@ struct HttpError {
     int status_code;
     const char* reason;
 };
+
+static bool get_content_length(
+    const HttpResponse& response,
+    std::optional<size_t>& content_length
+) {
+
+    content_length.reset();
+
+    for (const auto& header : response.headers) {
+
+        if (header.first != "content-length")
+            continue;
+
+        // Reject duplicate Content-Length headers
+        if (content_length.has_value())
+            return false;
+
+        size_t value = 0;
+
+        const char* begin = header.second.data();
+        const char* end = begin + header.second.size();
+
+        auto result = std::from_chars(begin, end, value);
+
+        if (result.ec != std::errc{} ||
+            result.ptr != end) {
+
+            return false;
+        }
+
+        content_length = value;
+    }
+
+    return true;
+}
 
 static HttpError validate_http_request(
     const HttpRequest& request
@@ -164,18 +207,24 @@ static int connect_to_backend(
     return backend_fd;
 }
 
-//backend response receiving and forwarding loop
 
-static bool forward_response(
+static bool receive_response_headers(
     int backend_fd,
-    int client_fd
+    std::string& response
 ) {
 
     char buffer[1024];
 
-    bool response_started = false;
-
     while (true) {
+
+        size_t header_end = response.find("\r\n\r\n");
+
+        if (header_end != std::string::npos) {
+            return header_end + 4 <= 8192;
+        }
+
+        if (response.size() >= 8192)
+            return false;
 
         ssize_t bytes_received = recv(
             backend_fd,
@@ -184,13 +233,265 @@ static bool forward_response(
             0
         );
 
+        if (bytes_received < 0) {
+
+            if (errno == EINTR)
+                continue;
+
+            perror("Failed to receive response headers");
+
+            return false;
+        }
+
+        if (bytes_received == 0)
+            return false;
+
+        response.append(buffer, bytes_received);
+    }
+}
+
+static bool build_response_headers(
+    const HttpResponse& response,
+    std::string& output
+) {
+
+    std::unordered_set<std::string> headers_to_remove = {
+        "connection",
+        "keep-alive",
+        "proxy-connection",
+        "transfer-encoding",
+        "te",
+        "trailer",
+        "upgrade",
+        "proxy-authenticate",
+        "proxy-authorization"
+    };
+
+    // Find additional connection-specific headers
+    for (const auto& header : response.headers) {
+
+        if (header.first != "connection")
+            continue;
+
+        std::istringstream stream(header.second);
+        std::string token;
+
+        while (std::getline(stream, token, ',')) {
+
+            size_t start = token.find_first_not_of(" \t");
+            size_t end = token.find_last_not_of(" \t");
+
+            if (start == std::string::npos)
+                continue;
+
+            token = token.substr(start, end - start + 1);
+
+            std::transform(
+                token.begin(),
+                token.end(),
+                token.begin(),
+                [](unsigned char c) {
+                    return std::tolower(c);
+                }
+            );
+
+            headers_to_remove.insert(token);
+        }
+    }
+
+    // Do not allow Connection to remove body framing
+    if (headers_to_remove.count("content-length"))
+        return false;
+
+    // Construct status line
+    output = response.version + " "
+           + std::to_string(response.status_code) + " "
+           + response.reason + "\r\n";
+
+    // Preserve remaining response headers
+    for (const auto& header : response.headers) {
+
+        if (headers_to_remove.count(header.first))
+            continue;
+
+        output += header.first + ": "
+                + header.second + "\r\n";
+    }
+
+    output += "Connection: close\r\n";
+    output += "\r\n";
+
+    return true;
+}
+
+//backend response receiving and forwarding loop
+
+static bool forward_response(
+    int backend_fd,
+    int client_fd
+) {
+
+    std::string raw_response;
+
+    // 1. Receive complete HTTP response headers
+    if (!receive_response_headers(backend_fd, raw_response)) {
+
+        send_http_error(client_fd, 502, "Bad Gateway");
+
+        return false;
+    }
+
+    // 2. Parse response headers
+    HttpResponse response;
+
+    if (!parse_http_response(raw_response, response)) {
+
+        send_http_error(client_fd, 502, "Bad Gateway");
+
+        return false;
+    }
+
+    // 3. Reject unsupported transfer encodings
+    for (const auto& header : response.headers) {
+
+        if (header.first == "transfer-encoding") {
+
+            send_http_error(client_fd, 502, "Bad Gateway");
+
+            return false;
+        }
+    }
+
+    // 4. Reject unsupported informational responses
+    if (response.status_code >= 100 &&
+        response.status_code < 200) {
+
+        send_http_error(client_fd, 502, "Bad Gateway");
+
+        return false;
+    }
+
+    // 5. Extract Content-Length
+    std::optional<size_t> content_length;
+
+    if (!get_content_length(response, content_length)) {
+
+        send_http_error(client_fd, 502, "Bad Gateway");
+
+        return false;
+    }
+
+    // 204 responses must not contain Content-Length
+    if (response.status_code == 204 &&
+        content_length.has_value()) {
+
+        send_http_error(client_fd, 502, "Bad Gateway");
+
+        return false;
+    }
+
+    // 205 responses must not contain content
+    if (response.status_code == 205 &&
+        content_length.has_value() &&
+        *content_length != 0) {
+
+        send_http_error(client_fd, 502, "Bad Gateway");
+
+        return false;
+    }
+
+    // 6. Determine whether a body is expected
+    bool no_body =
+        response.status_code == 204 ||
+        response.status_code == 205 ||
+        response.status_code == 304;
+
+    std::optional<size_t> remaining = content_length;
+
+    if (no_body)
+        remaining = 0;
+
+    // 7. Identify body bytes already received
+    size_t initial_body_size =
+        raw_response.size() - response.header_bytes;
+
+    if (remaining.has_value() &&
+        initial_body_size > *remaining) {
+
+        send_http_error(client_fd, 502, "Bad Gateway");
+
+        return false;
+    }
+
+    // 8. Reconstruct response headers
+    std::string forwarded_headers;
+
+    if (!build_response_headers(response, forwarded_headers)) {
+
+        send_http_error(client_fd, 502, "Bad Gateway");
+
+        return false;
+    }
+
+    // 9. Send response headers to client
+    if (!send_all(client_fd,
+                  forwarded_headers.data(),
+                  forwarded_headers.size())) {
+
+        return false;
+    }
+
+    // 10. Forward body bytes already received
+    if (initial_body_size > 0) {
+
+        if (!send_all(
+                client_fd,
+                raw_response.data() + response.header_bytes,
+                initial_body_size)) {
+
+            return false;
+        }
+
+        if (remaining.has_value())
+            *remaining -= initial_body_size;
+    }
+
+    // 11. Stream the remaining body
+    char buffer[1024];
+
+    while (!remaining.has_value() || *remaining > 0) {
+
+        size_t bytes_to_read = sizeof(buffer);
+
+        if (remaining.has_value()) {
+
+            bytes_to_read =
+                std::min(sizeof(buffer), *remaining);
+        }
+
+        ssize_t bytes_received = recv(
+            backend_fd,
+            buffer,
+            bytes_to_read,
+            0
+        );
+
+        if (bytes_received < 0) {
+
+            if (errno == EINTR)
+                continue;
+
+            perror("Error receiving response body");
+
+            return false;
+        }
+
         if (bytes_received == 0) {
 
-            if (!response_started) {
+            // Backend closed before expected body arrived
+            if (remaining.has_value() && *remaining > 0) {
 
-                send_http_error(
-                    client_fd, 502, "Bad Gateway"
-                );
+                std::cerr << "Incomplete response body\n";
 
                 return false;
             }
@@ -198,37 +499,19 @@ static bool forward_response(
             return true;
         }
 
-        if (bytes_received < 0) {
+        if (!send_all(client_fd, buffer, bytes_received)) {
 
-            if (errno == EINTR)
-                continue;
-
-            perror("Error receiving backend response");
-
-            if (!response_started) {
-
-                send_http_error(
-                    client_fd, 502, "Bad Gateway"
-                );
-            }
+            std::cerr << "Failed to forward response body\n";
 
             return false;
         }
 
-        response_started = true;
-
-        if (!send_all(client_fd,
-                      buffer,
-                      bytes_received)) {
-
-            std::cerr
-                << "Failed to forward backend response\n";
-
-            return false;
-        }
+        if (remaining.has_value())
+            *remaining -= bytes_received;
     }
-}
 
+    return true;
+}
 
 //request-handling pipeline.
 
@@ -276,7 +559,18 @@ int handle_client(int client_fd) {
     std::cout << "Version: " << parsed_request.version << "\n";
 
     // 4. Connect to backend
-    int backend_fd = connect_to_backend(client_fd, 9000);
+    const BackendServer& backend = select_backend();
+
+    std::cout << "Selected: " << backend.name
+            << " | Port: " << backend.port << "\n";
+
+    int backend_fd = connect_to_backend(
+        client_fd,
+        backend.port
+    );
+
+    if (backend_fd == -1)
+        return 1;
 
     if (backend_fd == -1)
         return 1;
@@ -302,8 +596,14 @@ int handle_client(int client_fd) {
         }
     }
 
+    if (status == 0) {
+        std::cout << "Request handled by "
+                << backend.name << "\n";
+    }
+
     // 7. Close backend connection
     close(backend_fd);
 
     return status;
 }
+

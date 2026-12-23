@@ -16,6 +16,7 @@ add_executable(reverse_proxy
     src/http_parser.cpp
     src/http_response.cpp
     src/proxy_handler.cpp
+    src/backend.cpp
 )
 
 add_executable(tcp_client src/client.cpp)

@@ -16,28 +16,29 @@ int main() {
 
     std::cout << "Server listening on port 8080\n";
 
-    int client_fd;
+    while (true) {
 
-    do {
-        client_fd = accept(server_fd, nullptr, nullptr);
-    } while (client_fd == -1 && errno == EINTR);
+        int client_fd = accept(
+            server_fd, nullptr, nullptr
+        );
 
-    if (client_fd == -1) {
+        if (client_fd == -1) {
 
-        perror("Accept failed");
-        close(server_fd);
+            if (errno == EINTR)
+                continue;
 
-        return 1;
+            perror("Accept failed");
+            break;
+        }
+
+        std::cout << "Client connected\n";
+
+        handle_client(client_fd);
+
+        close(client_fd);
     }
 
-    std::cout << "Client connected\n";
-
-    int status = handle_client(client_fd);
-
-    close(client_fd);
     close(server_fd);
 
-    std::cout << "Server closed\n";
-
-    return status;
+    return 0;
 }

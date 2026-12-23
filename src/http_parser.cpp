@@ -93,3 +93,164 @@ bool parse_http_request(
 
     return false;
 }
+
+
+static bool valid_header_name(const std::string& name) {
+
+    if (name.empty())
+        return false;
+
+    const std::string special = "!#$%&'*+-.^_`|~";
+
+    for (unsigned char c : name) {
+
+        bool alphanumeric =
+            (c >= 'a' && c <= 'z') ||
+            (c >= 'A' && c <= 'Z') ||
+            (c >= '0' && c <= '9');
+
+        if (!alphanumeric &&
+            special.find(c) == std::string::npos) {
+
+            return false;
+        }
+    }
+
+    return true;
+}
+
+static bool valid_header_value(const std::string& value) {
+
+    for (unsigned char c : value) {
+
+        if ((c < 32 && c != '\t') || c == 127)
+            return false;
+    }
+
+    return true;
+}
+
+
+bool parse_http_response(
+    const std::string& raw_response,
+    HttpResponse& parsed_response
+) {
+
+    parsed_response = HttpResponse{};
+
+    // 1. Find the end of response headers
+    size_t header_end = raw_response.find("\r\n\r\n");
+
+    if (header_end == std::string::npos)
+        return false;
+
+    parsed_response.header_bytes = header_end + 4;
+
+    // 2. Extract the status line
+    size_t line_end = raw_response.find("\r\n");
+
+    std::string status_line =
+        raw_response.substr(0, line_end);
+
+    // 3. Find the separators in the status line
+    size_t first_space = status_line.find(' ');
+
+    if (first_space == std::string::npos)
+        return false;
+
+    size_t second_space =
+        status_line.find(' ', first_space + 1);
+
+    if (second_space == std::string::npos)
+        return false;
+
+    // 4. Extract HTTP version
+    parsed_response.version =
+        status_line.substr(0, first_space);
+
+    if (parsed_response.version != "HTTP/1.0" &&
+        parsed_response.version != "HTTP/1.1") {
+
+        return false;
+    }
+
+    // 5. Extract status code
+    std::string code = status_line.substr(
+        first_space + 1,
+        second_space - first_space - 1
+    );
+
+    if (code.size() != 3 ||
+        code.find_first_not_of("0123456789")
+            != std::string::npos) {
+
+        return false;
+    }
+
+    parsed_response.status_code = std::stoi(code);
+
+    if (parsed_response.status_code < 100 ||
+        parsed_response.status_code > 599) {
+
+        return false;
+    }
+
+    // 6. Extract reason phrase
+    parsed_response.reason =
+        status_line.substr(second_space + 1);
+
+    if (!valid_header_value(parsed_response.reason))
+        return false;
+
+    // 7. Parse individual response headers
+    size_t position = line_end + 2;
+
+    while (position < header_end) {
+
+        size_t next_line_end =
+            raw_response.find("\r\n", position);
+
+        if (next_line_end == std::string::npos ||
+            next_line_end > header_end) {
+
+            return false;
+        }
+
+        std::string line = raw_response.substr(
+            position,
+            next_line_end - position
+        );
+
+        size_t colon_pos = line.find(':');
+
+        if (colon_pos == std::string::npos)
+            return false;
+
+        std::string key = line.substr(0, colon_pos);
+        std::string value = line.substr(colon_pos + 1);
+
+        if (!valid_header_name(key) ||
+            !valid_header_value(value)) {
+
+            return false;
+        }
+
+        value = trim(value);
+
+        // Convert header name to lowercase
+        std::transform(
+            key.begin(),
+            key.end(),
+            key.begin(),
+            [](unsigned char c) {
+                return std::tolower(c);
+            }
+        );
+
+        parsed_response.headers.emplace_back(key, value);
+
+        position = next_line_end + 2;
+    }
+
+    return true;
+}
